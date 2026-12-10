@@ -22,6 +22,7 @@ import tempfile
 import webbrowser
 import wsgiref.simple_server
 from pathlib import Path
+from beatrice_events import event_from_log, publish_event, LIVE_KINDS
 
 MESES = [
     "JANEIRO", "FEVEREIRO", "MARCO", "ABRIL", "MAIO", "JUNHO",
@@ -31,7 +32,7 @@ MESES = [
 APP_NAME = "PdfWatcher"
 CONFIG_FILE_NAME = "config.json"
 NFES_PACOTE_RE = re.compile(r"nfes\s*-\s*\d+\s*-\s*\d+", re.IGNORECASE)
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.6"
 GITHUB_REPO = "AlleexMarttins/autowriter"
 DEFAULT_SHARED_BEATRICE_DIR = r"\\srv-mva\EH\Pasta Compartilhada Financeiro"
 _STATE_WRITE_ERROR_LOG_AT: dict[str, float] = {}
@@ -577,7 +578,10 @@ def _compactar_logs(base_dir: Path, retention_days: int = 14) -> dict[str, dict[
 def _log(msg: str, log_path: Path):
     ts = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
     linha = f"[{ts}] {msg}"
-    print(linha)
+    try:
+        print(linha)
+    except (OSError, ValueError, UnicodeError):
+        pass  # Console ausente/encerrado não pode derrubar o monitor nem o log em disco.
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         if _mensagem_repetida_no_log(log_path, msg):
@@ -848,6 +852,19 @@ def criar_pasta_data_boleto(base_dir: Path) -> Path:
     return destino
 
 
+def _preparar_destino_seguro(base_dir, *, boleto=False, log=print):
+    """Falha de uma pasta não encerra a rotina; a origem continua intocada."""
+    try:
+        return criar_pasta_data_boleto(base_dir) if boleto else criar_pasta_data(base_dir)
+    except OSError as error:
+        from beatrice_failures import exception_record
+        diagnostic = exception_record(error)
+        diagnostic.pop('recorded_at', None)  # Mensagem estável permite filtragem de repetição.
+        log('Erro ao preparar destino; arquivo preservado para o próximo ciclo. '
+            + json.dumps(diagnostic, ensure_ascii=False))
+        return None
+
+
 def _pasta_destino_mes_atual(base_dir: Path) -> Path:
     hoje = datetime.now()
     return base_dir / hoje.strftime("%Y") / MESES[hoje.month - 1]
@@ -1063,6 +1080,25 @@ def _eh_boleto_valido(nome: str) -> bool:
     return Path(n).suffix == ".pdf"
 
 
+def _numero_boleto_rotulado(texto: str, rotulo: str) -> str | None:
+    """Read only a numeric value attached to its label, never a later field."""
+    normalizado = "".join(
+        char for char in unicodedata.normalize("NFKD", texto)
+        if not unicodedata.combining(char)
+    )
+    linhas = [linha.strip() for linha in normalizado.splitlines() if linha.strip()]
+    for index, linha in enumerate(linhas):
+        match = re.fullmatch(rf"(?:{rotulo})\s*:?\s*(.*)", linha, re.IGNORECASE)
+        if not match:
+            continue
+        valor = match.group(1).strip()
+        if not valor and index + 1 < len(linhas):
+            valor = linhas[index + 1]
+        if re.fullmatch(r"\d{1,20}(?:-\d{1,2})?", valor):
+            return valor
+    return None
+
+
 def _extrair_info_boleto_pdf(caminho: Path, log=print, texto: str | None = None) -> dict[str, str | None]:
     if texto is None:
         texto = _extrair_texto_pdf(caminho, log=log) or ""
@@ -1077,8 +1113,14 @@ def _extrair_info_boleto_pdf(caminho: Path, log=print, texto: str | None = None)
 
     texto_numeros = re.sub(r"(?<=\d)\s*-\s*(?=\d)", "-", texto)
 
+    documento_rotulado = _numero_boleto_rotulado(
+        texto_numeros, r"Numero\s+do\s+Documento|N\.\s*documento|Nr\.\s*do\s+documento"
+    )
     nf = None
-    nosso_numero_sicoob = None
+    if documento_rotulado and re.fullmatch(r"\d{1,12}(?:-\d{1,2})?", documento_rotulado):
+        nf = documento_rotulado.split("-", 1)[0].lstrip("0") or None
+    # Explicit Nosso Número is authoritative; do not invent a check digit.
+    nosso_numero_sicoob = _numero_boleto_rotulado(texto_numeros, r"Nosso\s+Numero")
 
     def _formatar_nosso_sicoob(valor: str | None) -> str | None:
         valor = (valor or "").strip()
@@ -1098,8 +1140,8 @@ def _extrair_info_boleto_pdf(caminho: Path, log=print, texto: str | None = None)
         texto_numeros, re.IGNORECASE
     )
     if m_sicoob:
-        nf = m_sicoob.group(1).lstrip("0") or m_sicoob.group(1)
-        nosso_numero_sicoob = _formatar_nosso_sicoob(m_sicoob.group(2))
+        nf = nf or m_sicoob.group(1).lstrip("0") or m_sicoob.group(1)
+        nosso_numero_sicoob = nosso_numero_sicoob or _formatar_nosso_sicoob(m_sicoob.group(2))
 
     # I also look for an isolated "XXXX-D" line as Nosso Número fallback (when summary line absent)
     if not nosso_numero_sicoob:
@@ -1107,6 +1149,8 @@ def _extrair_info_boleto_pdf(caminho: Path, log=print, texto: str | None = None)
         for ln in linhas_texto:
             m_nn_isolado = re.fullmatch(r"(\d{4,8})-(\d{1,2})", ln.strip())
             if m_nn_isolado:
+                if nf and (m_nn_isolado.group(1).lstrip("0") or "0") == nf:
+                    continue
                 nosso_numero_sicoob = ln.strip()
                 break
 
@@ -1335,6 +1379,8 @@ def _extrair_info_boleto_pdf(caminho: Path, log=print, texto: str | None = None)
         if not valor:
             return False
         valor = valor.strip()
+        if documento_rotulado and valor == documento_rotulado:
+            return False
         v = re.sub(r"\D", "", valor)
         if not v:
             return False
@@ -2583,7 +2629,9 @@ def _processar_pasta_nfes(pasta: Path, destinos_xml: dict[str, Path], cnpj_mva: 
             cache[xml_key] = time.time()
             continue
         pagamento = _resumo_pagamento_xml(texto)
-        destino_dir = criar_pasta_data(destino_base)
+        destino_dir = _preparar_destino_seguro(destino_base, log=log)
+        if destino_dir is None:
+            continue
         log(f"XML movendo para: {destino_dir}")
         movido = mover_pdf(xml_path, destino_dir, log=log, novo_nome=_nome_xml_por_id(texto, xml_path.name))
         if movido:
@@ -2678,7 +2726,9 @@ def processar_xmls(downloads_dir: Path, destinos_xml: dict[str, Path], cnpj_mva:
             cache[cache_key] = agora
             continue
         pagamento = _resumo_pagamento_xml(texto)
-        destino_dir = criar_pasta_data(destino_base)
+        destino_dir = _preparar_destino_seguro(destino_base, log=log)
+        if destino_dir is None:
+            continue
         log(f"XML movendo para: {destino_dir}")
         movido = mover_pdf(caminho, destino_dir, log=log, novo_nome=_nome_xml_por_id(texto, nome))
         if movido:
@@ -2770,7 +2820,9 @@ def processar_pdfs(downloads_dir: Path, destino_mva: Path, destino_horizonte: Pa
             cache[cache_key] = agora
             continue
         if texto_mva and texto and texto_mva.lower() in texto.lower():
-            destino_dir = criar_pasta_data(destino_mva)
+            destino_dir = _preparar_destino_seguro(destino_mva, log=log)
+            if destino_dir is None:
+                continue
             novo_nome = _montar_nome_pdf(texto, log=log)
             if not novo_nome:
                 if debug_log:
@@ -2784,7 +2836,9 @@ def processar_pdfs(downloads_dir: Path, destino_mva: Path, destino_horizonte: Pa
             cache[cache_key] = agora
             continue
         if texto_horizonte and texto and texto_horizonte.lower() in texto.lower():
-            destino_dir = criar_pasta_data(destino_horizonte)
+            destino_dir = _preparar_destino_seguro(destino_horizonte, log=log)
+            if destino_dir is None:
+                continue
             novo_nome = _montar_nome_pdf(texto, log=log)
             if not novo_nome:
                 if debug_log:
@@ -2803,7 +2857,9 @@ def processar_pdfs(downloads_dir: Path, destino_mva: Path, destino_horizonte: Pa
             if debug_log:
                 debug_log(f"[PDF] Ignorado (texto MVA/HORIZONTE nao encontrado): {caminho}")
             continue
-        destino_dir = criar_pasta_data(destino_mva)
+        destino_dir = _preparar_destino_seguro(destino_mva, log=log)
+        if destino_dir is None:
+            continue
         log(f"PDF movendo para: {destino_dir}")
         movido = mover_pdf(caminho, destino_dir, log=log)
         if movido:
@@ -2903,20 +2959,23 @@ def processar_boletos(
             continue
         benef = (info_boleto.get("beneficiario") or "").lower()
         benef_cnpj = (info_boleto.get("beneficiario_cnpj") or "").strip()
-        destino_dir = criar_pasta_data_boleto(destino_mva)
+        destino_base = destino_mva
         empresa = "MVA"
         if cnpj_horizonte and benef_cnpj and benef_cnpj == cnpj_horizonte:
-            destino_dir = criar_pasta_data_boleto(destino_horizonte)
+            destino_base = destino_horizonte
             empresa = "HORIZONTE"
         elif cnpj_mva and benef_cnpj and benef_cnpj == cnpj_mva:
-            destino_dir = criar_pasta_data_boleto(destino_mva)
+            destino_base = destino_mva
             empresa = "MVA"
         elif texto_horizonte and texto_horizonte in benef:
-            destino_dir = criar_pasta_data_boleto(destino_horizonte)
+            destino_base = destino_horizonte
             empresa = "HORIZONTE"
         elif texto_mva and texto_mva in benef:
-            destino_dir = criar_pasta_data_boleto(destino_mva)
+            destino_base = destino_mva
             empresa = "MVA"
+        destino_dir = _preparar_destino_seguro(destino_base, boleto=True, log=log)
+        if destino_dir is None:
+            continue
         if not (info_boleto.get("nosso_numero") or "").strip():
             pendente_dir = workspace_dir or downloads_dir
             movido = _encaminhar_boleto_pendente(caminho, pendente_dir, info_boleto, log=log)
@@ -3053,6 +3112,16 @@ def _tentar_criar_rascunhos(
     return gmail_ok
 
 
+def _pastas_historico_recentes(base, *, boleto=False):
+    """Janela fixa de dois meses; não percorre anos inteiros na rede."""
+    current = datetime.now().replace(day=1)
+    previous = current - timedelta(days=1)
+    dates = (previous, current)
+    if boleto:
+        return [Path(base) / date.strftime('%m-%Y') for date in dates]
+    return [Path(base) / date.strftime('%Y') / MESES[date.month - 1] for date in dates]
+
+
 def _coletar_eventos_existentes_mes_atual(
     destinos_pdf: list[Path],
     destinos_xml: list[Path],
@@ -3070,11 +3139,9 @@ def _coletar_eventos_existentes_mes_atual(
     xmls = []
     for idx_base, base in enumerate(destinos_xml):
         grupo = "HORIZONTE" if idx_base == 1 else "MVA"
-        pasta = _pasta_destino_mes_atual(base)
-        if not pasta.exists():
-            continue
-        # XMLs arquivados so entram pelo mes atual.
-        xmls.extend([(grupo, p) for p in pasta.rglob("*.xml") if p.is_file()])
+        for pasta in _pastas_historico_recentes(base):
+            if pasta.exists():
+                xmls.extend([(grupo, p) for p in pasta.rglob("*.xml") if p.is_file()])
     xmls = _filtrar_arquivos_existentes_relevantes(xmls, seen_files=seen_files, only_new=only_new)
     current_keys.update(key for _, _, key, _ in xmls)
     for idx, (grupo, p, key, assinatura) in enumerate(xmls, start=1):
@@ -3113,11 +3180,9 @@ def _coletar_eventos_existentes_mes_atual(
     pdfs = []
     for idx_base, base in enumerate(destinos_pdf):
         grupo = "HORIZONTE" if idx_base == 1 else "MVA"
-        pasta = _pasta_destino_mes_atual(base)
-        if not pasta.exists():
-            continue
-        # PDFs arquivados so entram pelo mes atual para evitar releitura de meses antigos.
-        pdfs.extend([(grupo, p) for p in pasta.rglob("*.pdf") if p.is_file()])
+        for pasta in _pastas_historico_recentes(base):
+            if pasta.exists():
+                pdfs.extend([(grupo, p) for p in pasta.rglob("*.pdf") if p.is_file()])
     pdfs = _filtrar_arquivos_existentes_relevantes(pdfs, seen_files=seen_files, only_new=only_new)
     current_keys.update(key for _, _, key, _ in pdfs)
     for idx, (grupo, p, key, assinatura) in enumerate(pdfs, start=1):
@@ -3155,11 +3220,9 @@ def _coletar_eventos_existentes_mes_atual(
     boletos = []
     for idx_base, base in enumerate(destinos_boleto):
         grupo = "HORIZONTE" if idx_base == 1 else "MVA"
-        pasta = _pasta_boleto_mes_atual(base)
-        if not pasta.exists():
-            continue
-        # Boletos arquivados tambem sao limitados ao mes atual.
-        boletos.extend([(grupo, p) for p in pasta.rglob("*.pdf") if p.is_file()])
+        for pasta in _pastas_historico_recentes(base, boleto=True):
+            if pasta.exists():
+                boletos.extend([(grupo, p) for p in pasta.rglob("*.pdf") if p.is_file()])
     boletos = _filtrar_arquivos_existentes_relevantes(boletos, seen_files=seen_files, only_new=only_new)
     current_keys.update(key for _, _, key, _ in boletos)
     for idx, (grupo, p, key, assinatura) in enumerate(boletos, start=1):
@@ -4416,9 +4479,14 @@ def _abrir_status(base_dir: Path, log=print):
     reset_notice = QLabel("")
     reset_notice.setObjectName("subtitle")
     reset_notice.setWordWrap(True)
+    health_notice = QLabel("")
+    health_notice.setTextFormat(Qt.PlainText)
+    health_notice.setWordWrap(True)
+    health_notice.setAlignment(Qt.AlignCenter)
     layout.addWidget(phase)
     layout.addWidget(detail)
     layout.addWidget(reset_notice)
+    layout.addWidget(health_notice)
 
     grid = QGridLayout()
     grid.setHorizontalSpacing(14)
@@ -4476,6 +4544,20 @@ def _abrir_status(base_dir: Path, log=print):
 
     def carregar():
         status = _carregar_status(base_dir, log=log)
+        from beatrice_health import assess_health
+        health = assess_health(status)
+        try:
+            diagnostic = json.loads(_status_path(base_dir).with_name('monitor-health.json').read_text(encoding='utf-8'))
+            checked = datetime.fromisoformat(diagnostic['checked_at'])
+            if 0 <= (datetime.now() - checked).total_seconds() < 30 and diagnostic.get('state') == 'stopped':
+                health = diagnostic
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        unhealthy = health['state'] in {'stalled', 'stopped'}
+        health_notice.setText(health['message'] + (
+            ' O botão Reiniciar apenas solicita um novo ciclo; se a rotina não responder, é necessário reabrir o aplicativo.'
+            if unhealthy else ''))
+        health_notice.setStyleSheet('color: #ffb366; font-weight: bold;' if unhealthy else '')
         busy = bool(status.get("busy"))
         progress_percent = int(status.get("progress_percent") or (0 if busy else 100))
         progress_percent = max(0, min(100, progress_percent))
@@ -5058,6 +5140,15 @@ def _fluxo_primeira_execucao(base_dir: Path, log=print):
         app.quit()
 
 
+def _log_com_eventos_pet(output_log, events_path):
+    def log(msg: str):
+        output_log(msg)
+        event = event_from_log(msg)
+        if event:
+            publish_event(events_path, event)
+    return log
+
+
 def _run_loop(stop_event: threading.Event, log):
     base_dir = _base_dir()
     log_path = _log_path(base_dir)
@@ -5067,7 +5158,9 @@ def _run_loop(stop_event: threading.Event, log):
     def inner_debug(msg: str):
         _log(msg, debug_log_path)
 
-    log = log or inner_log
+    output_log = log or inner_log
+    pet_events_path = _status_path(base_dir).with_name('pet-events.json')
+    log = _log_com_eventos_pet(output_log, pet_events_path)
 
     nome_arquivo = os.getenv("PDF_NOME", "").strip()
     padrao_regex = os.getenv("PDF_PATTERN", "").strip()
@@ -5265,6 +5358,12 @@ def _run_loop(stop_event: threading.Event, log):
                 current_file = str(item or "")
                 current_dir = ""
             detail = f"{action}: {current_file}" if current_file else action
+            live_item = kind.casefold() in LIVE_KINDS
+            cached_item = isinstance(item, Path) and _cache_key_arquivo(item, kind.upper()) in cache
+            active_item = live_item and not cached_item
+            if active_item:
+                publish_event(pet_events_path, {'type': 'analysis', 'message': detail,
+                                               'file': current_file, 'kind': kind})
             atualizar_status(
                 phase_name,
                 detail,
@@ -5277,6 +5376,7 @@ def _run_loop(stop_event: threading.Event, log):
                 current_dir=current_dir,
                 current_index=index_seguro,
                 current_total=total_seguro,
+                pet_analysis_active=active_item,
             )
 
         def coletar_eventos_existentes(detalhe: str, only_new: bool = False) -> list[dict]:
@@ -6385,6 +6485,31 @@ def _abrir_review(base_dir: Path, log=print):
         app.quit()
 
 
+_pet_process = None
+
+
+def _abrir_pet_em_thread(base_dir: Path, log=print):
+    global _pet_process
+    with _config_window_lock:
+        if _pet_process and _pet_process.poll() is None:
+            # Reabre a saudação se o usuário tiver ocultado a janela.
+            _pet_process.terminate()
+            try:
+                _pet_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                log("A Beatrice ainda está fechando. Tente chamar novamente.")
+                return
+        try:
+            cmd = ([sys.executable, "--pet"] if getattr(sys, "frozen", False)
+                   else [sys.executable, str(Path(__file__).resolve()), "--pet"])
+            _pet_process = subprocess.Popen(
+                cmd, cwd=base_dir,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:
+            log(f"Falha ao abrir o pet Beatrice: {e}")
+
+
 def _run_tray():
     try:
         import pystray
@@ -6393,9 +6518,15 @@ def _run_tray():
         return
 
     stop_event = threading.Event()
-    thread = threading.Thread(target=_run_loop, args=(stop_event, None), daemon=True)
+    from beatrice_failures import run_guarded
+    failure_path = _status_path(_base_dir()).with_name('monitor-failure.json')
+    thread = threading.Thread(target=run_guarded,
+                              args=(_run_loop, stop_event, failure_path), daemon=True)
     thread.start()
     base_dir = _base_dir()
+
+    def on_pet(icon, item):
+        _abrir_pet_em_thread(base_dir, log=print)
 
     def on_config(icon, item):
         _abrir_interface_config_em_thread(base_dir, log=print)
@@ -6414,9 +6545,12 @@ def _run_tray():
 
     def on_quit(icon, item):
         stop_event.set()
+        if _pet_process and _pet_process.poll() is None:
+            _pet_process.terminate()
         icon.stop()
 
     menu = pystray.Menu(
+        pystray.MenuItem("Chamar Beatrice", on_pet),
         pystray.MenuItem("Configurar pastas", on_config),
         pystray.MenuItem("Revisão de Boletos (Beatrice)", on_review),
         pystray.MenuItem("Status", on_status),
@@ -6425,6 +6559,34 @@ def _run_tray():
         pystray.MenuItem("Sair", on_quit),
     )
     icon = pystray.Icon("PdfWatcher", _criar_icone_tray(), "PdfWatcher", menu)
+    def watch_health():
+        from beatrice_health import assess_health, HealthTransitions
+        from beatrice_events import publish_event
+        transitions = HealthTransitions()
+        started = time.monotonic()
+        while not stop_event.wait(10):
+            if time.monotonic() - started < 30:
+                continue
+            try:
+                health = assess_health(_carregar_status(base_dir, log=lambda *a: None),
+                                       worker_alive=thread.is_alive())
+                # Arquivo separado: o observador nunca renova o status do trabalho.
+                health.update(checked_at=datetime.now().isoformat(timespec='seconds'),
+                              observer_pid=os.getpid())
+                path = _status_path(base_dir).with_name('monitor-health.json')
+                _gravar_texto_resiliente(path, json.dumps(health, ensure_ascii=False))
+                if transitions.changed(health['state']):
+                    message = health['message']
+                    _log('Saúde do monitor: ' + health['state'], _log_path(base_dir))
+                    if health['state'] != 'healthy':
+                        publish_event(_status_path(base_dir).with_name('pet-events.json'),
+                                      {'type': 'problem', 'message': message})
+                        icon.notify(message, 'Beatrice — Atenção ao monitor')
+            except Exception:
+                # Falha de notificação nunca interrompe o processamento de documentos.
+                continue
+    threading.Thread(target=watch_health, name='BeatriceHealth', daemon=True).start()
+    _abrir_pet_em_thread(base_dir, log=print)
     icon.run()
 
 def _single_instance_guard() -> bool:
@@ -6443,11 +6605,20 @@ def main():
     parser.add_argument("--logs", action="store_true", help="Abre o visualizador de logs e sai.")
     parser.add_argument("--status", action="store_true", help="Abre a janela de status e sai.")
     parser.add_argument("--review", action="store_true", help="Abre a interface de revisão de boletos.")
+    parser.add_argument("--pet", action="store_true", help="Abre a assistente animada de transferência, somente leitura.")
+    parser.add_argument("--pet-check", action="store_true", help="Valida os GIFs do pet sem iniciar o monitor.")
+    parser.add_argument("--health-check", action="store_true", help="Consulta a saúde local sem iniciar monitor ou Gmail.")
     parser.add_argument("--check-update", action="store_true", help="Abre a verificação manual de atualização e sai.")
     args = parser.parse_args()
     base_dir = _base_dir()
 
-    if not args.config and not args.logs and not args.status and not args.check_update and not args.review:
+    if args.health_check:
+        from beatrice_health import assess_health
+        health = assess_health(_carregar_status(base_dir, log=lambda *a: None))
+        print(json.dumps(health, ensure_ascii=False))
+        sys.exit(0 if health['state'] == 'healthy' else (2 if health['state'] == 'unknown' else 1))
+
+    if not args.config and not args.logs and not args.status and not args.check_update and not args.review and not args.pet and not args.pet_check:
         if not _single_instance_guard():
             try:
                 from PySide6.QtWidgets import QMessageBox, QApplication
@@ -6457,7 +6628,14 @@ def main():
                 pass
             return
 
-    if args.config:
+    if args.pet_check:
+        from beatrice_pet import validate_assets
+        sys.exit(0 if validate_assets(_bundle_dir(), os.getenv('PDF_PET_CHECK_REPORT')) else 1)
+    elif args.pet:
+        from beatrice_pet import run_pet
+        run_pet(_bundle_dir(), _status_path(base_dir), _log_path(base_dir),
+                lambda: _abrir_status_em_thread(base_dir, log=print))
+    elif args.config:
         _garantir_arquivos_iniciais(base_dir, log=print)
         _abrir_interface_config(base_dir, log=print)
     elif args.logs:
